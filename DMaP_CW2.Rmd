@@ -5,26 +5,33 @@ date: "2026-11-22"
 ---
 
 ```{r data loading}
+tData = read.csv("Trumps_Legacy.csv", header = TRUE)
 
 ```
 
 
+```{r data cleaning}
+tData = read.csv("Trumps_Legacy.csv", header = TRUE)
+tData[tData$id == 132833000000000000000000, "text"]
+
+```
+
+## at 185 retweets and 0 favourites do cut off
+```{r data pre processing}
+tData = read.csv("Trumps_Legcy(in).csv", header = TRUE)
+# 1. Which IDs appear more than once, and how often
+dupIDs <- table(tData$id)
+dupIDs <- dupIDs[dupIDs > 1]
+print(dupIDs)
+
+# 2. All rows that have a duplicated ID (every copy, not just the repeats)
+dupRows <- tData[tData$id %in% names(dupIDs), ]
+dupRows <- dupRows[order(dupRows$id), ]
+print(dupRows)
+
+# 3. Quick checks
+anyDuplicated(tData$id)        # index of first duplicate, 0 if none
+sum(duplicated(tData$id))      # number of redundant rows
+```
 ## R Markdown
 
-This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
-
-When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
-
-```{r cars}
-summary(cars)
-```
-
-## Including Plots
-
-You can also embed plots, for example:
-
-```{r pressure, echo=FALSE}
-plot(pressure)
-```
-
-Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
