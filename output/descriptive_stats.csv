@@ -1,0 +1,10 @@
+statistic,value
+documents_loaded,594
+documents_after_dedupe,594
+documents_with_tokens,594
+total_tokens,49732
+vocabulary_size,5091
+mean_tokens_per_doc,83.72
+median_tokens_per_doc,83
+min_tokens_per_doc,1
+max_tokens_per_doc,184

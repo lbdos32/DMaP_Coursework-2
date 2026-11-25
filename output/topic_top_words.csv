@@ -1,0 +1,11 @@
+topic,word_1,word_2,word_3,word_4,word_5,word_6,word_7,word_8,word_9,word_10
+1,disorder,ald,acid,recessive,defect,autosomal,encode,link,form,beta
+2,cancer,brca,breast,ovarian,compositemention,age,germline,risk,include,hereditary
+3,syndrome,affect,phenotype,individual,clinical,female,abnormality,pws,mild,observe
+4,apc,tumor,domain,familial,bind,line,type,dna,function,atm
+5,locus,linkage,map,marker,deletion,clone,dna,dx,support,probe
+6,level,increase,expression,homozygous,control,subject,low,effect,serum,demonstrate
+7,activity,variant,deficient,glucose,molecular,dehydrogenase,phosphate,complement,enzyme,type
+8,mouse,dystrophy,repeat,dmd,muscular,muscle,tissue,myotonic,expansion,duchenne
+9,allele,population,carrier,common,haplotype,frequency,origin,pah,polymorphism,mutant
+10,exon,deletion,site,splice,detect,single,missense,cdna,codon,substitution

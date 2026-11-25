@@ -4,34 +4,264 @@ output: html_document
 date: "2026-11-22"
 ---
 
-```{r data loading}
-tData = read.csv("Trumps_Legacy.csv", header = TRUE)
-
-```
-
-
-```{r data cleaning}
-tData = read.csv("Trumps_Legacy.csv", header = TRUE)
-tData[tData$id == 132833000000000000000000, "text"]
-
-```
-
-## at 185 retweets and 0 favourites do cut off
 ```{r data pre processing}
-tData = read.csv("Trumps_Legcy(in).csv", header = TRUE)
-# 1. Which IDs appear more than once, and how often
-dupIDs <- table(tData$id)
-dupIDs <- dupIDs[dupIDs > 1]
-print(dupIDs)
+# =============================================================================
+# Text topic-modelling pipeline
+# 01 Load  02 Clean  03 Pre-process (dedupe, spelling, lemmatise, save)
+# 04 Summarise (word count after stop-word refinement)
+# 05 Visualise + build DTM   06 Topic model + export
+#
+# Usage: open the .Rproj, put data in data/, edit the config, source this file.
+# =============================================================================
 
-# 2. All rows that have a duplicated ID (every copy, not just the repeats)
-dupRows <- tData[tData$id %in% names(dupIDs), ]
-dupRows <- dupRows[order(dupRows$id), ]
-print(dupRows)
+# ---- 0. Setup ---------------------------------------------------------------
+pkgs <- c("tidyverse", "tidytext", "topicmodels", "readxl", "here",
+          "hunspell", "textstem", "reshape2")
+missing_pkgs <- pkgs[!pkgs %in% rownames(installed.packages())]
+if (length(missing_pkgs)) install.packages(missing_pkgs)
+invisible(lapply(pkgs, library, character.only = TRUE))
 
-# 3. Quick checks
-anyDuplicated(tData$id)        # index of first duplicate, 0 if none
-sum(duplicated(tData$id))      # number of redundant rows
+# ---- Configuration (edit these) ---------------------------------------------
+INPUT_FILE     <- here("data", "pubmed_disease_corpus.txt")  # .csv, .xlsx or .txt
+TEXT_COL       <- NULL    # column name/number with the text; NULL = auto-detect
+HAS_HEADER     <- FALSE   # your example data had no header row
+K_TOPICS       <- 10
+SEED           <- 42
+MIN_DOCS       <- 5       # drop words in fewer documents than this
+STOP_DOC_PROP  <- 0.25    # words in more than this share of docs become stop words
+REPEAT_TOPICS  <- 3       # word in top 10 of this many topics becomes a stop word
+SPELL_MAX_FREQ <- 2       # only try to correct words seen this rarely
+SPELL_DICT     <- "en_US" # hunspell dictionary
+
+DIRS <- list(processed = here("data", "processed"),
+             output    = here("output"),
+             figures   = here("figures"))
+invisible(lapply(DIRS, dir.create, showWarnings = FALSE, recursive = TRUE))
+
+DOMAIN_STOPS <- c("rt", "http", "https", "amp", "via", "cont", "study", "patient", "method", "result", "conclusion", "background", "group")
+
+# ---- 01 Load the data -------------------------------------------------------
+load_text <- function(path, text_col = NULL, header = TRUE) {
+  ext <- tolower(tools::file_ext(path))
+  raw <- switch(
+    ext,
+    csv  = read_csv(path, col_names = header,
+                    col_types = cols(.default = col_character())),
+    xlsx = ,
+    xls  = read_excel(path, col_names = header, col_types = "text"),
+    txt  = tibble(text = readLines(path, warn = FALSE)),
+    stop("Unsupported file type: ", ext)
+  )
+  if (is.null(text_col)) {
+    avg_len  <- sapply(raw, function(x) mean(nchar(x), na.rm = TRUE))
+    text_col <- names(raw)[which.max(avg_len)]
+    message("Auto-detected text column: ", text_col)
+  }
+  # Own unique key: imported IDs can be damaged (e.g. rounded by Excel)
+  df <- raw %>%
+    transmute(doc_id = as.character(row_number()), text = .data[[text_col]]) %>%
+    filter(!is.na(text), str_squish(text) != "")
+  stopifnot(nrow(df) > 0, !anyDuplicated(df$doc_id))
+  message("Loaded ", nrow(df), " documents")
+  df
+}
+
+# ---- 02 Clean the data ------------------------------------------------------
+clean_text <- function(df) {
+  df %>%
+    mutate(text = text %>%
+             str_to_lower() %>%
+             str_remove_all("https?://\\S+|www\\.\\S+") %>%
+             str_remove_all("@\\w+") %>%
+             str_replace_all("&amp;", " ") %>%
+             str_replace_all("[^a-z\\s]", " ") %>%
+             str_squish()) %>%
+    filter(text != "")
+}
+
+# ---- 03 Pre-process ---------------------------------------------------------
+remove_duplicates <- function(df) {
+  out <- df %>% distinct(text, .keep_all = TRUE)
+  message("Removed ", nrow(df) - nrow(out), " duplicate documents")
+  out
+}
+
+tokenise <- function(df) {
+  df %>% unnest_tokens(word, text) %>% filter(str_length(word) > 2)
+}
+
+# Corrects only rare, dictionary-unknown words; logs every change for review
+correct_spelling <- function(tokens, max_freq, dict_name, log_path) {
+  dict  <- hunspell::dictionary(dict_name)
+  vocab <- tokens %>% count(word, name = "n")
+  suspects <- vocab %>%
+    filter(n <= max_freq, !hunspell_check(word, dict = dict))
+
+  fixes <- suspects %>%
+    mutate(suggestion = map_chr(hunspell_suggest(word, dict = dict),
+                                ~ if (length(.x)) str_to_lower(.x[1]) else NA_character_)) %>%
+    filter(!is.na(suggestion), str_detect(suggestion, "^[a-z]+$"),
+           suggestion != word)
+
+  write_csv(fixes, log_path)
+  message("Spelling: corrected ", nrow(fixes), " of ", nrow(vocab), " unique words")
+
+  tokens %>%
+    left_join(fixes %>% select(word, suggestion), by = "word") %>%
+    mutate(word = coalesce(suggestion, word)) %>%
+    select(-suggestion)
+}
+
+lemmatise <- function(tokens) {
+  map <- tokens %>% distinct(word) %>%
+    mutate(lemma = lemmatize_words(word))
+  tokens %>% left_join(map, by = "word") %>%
+    mutate(word = lemma) %>% select(-lemma)
+}
+
+# ---- 04 Summarise: refine stop words, then word count -----------------------
+word_doc_stats <- function(tokens) {
+  total_docs <- n_distinct(tokens$doc_id)
+  tokens %>% distinct(doc_id, word) %>% count(word, name = "doc_freq") %>%
+    mutate(doc_prop = doc_freq / total_docs)
+}
+
+refine_stopwords <- function(tokens, stop_doc_prop) {
+  base <- bind_rows(stop_words %>% select(word),
+                    tibble(word = DOMAIN_STOPS)) %>% distinct()
+  freq_stops <- word_doc_stats(tokens) %>%
+    filter(doc_prop > stop_doc_prop) %>%
+    transmute(word, reason = "appears in many documents (low discrimination)",
+              doc_prop = round(doc_prop, 3))
+  list(base = base, custom = freq_stops)
+}
+
+apply_stops <- function(tokens, stops) {
+  all_stops <- bind_rows(stops$base, stops$custom %>% select(word)) %>% distinct()
+  anti_join(tokens, all_stops, by = "word")
+}
+
+write_descriptives <- function(n_loaded, n_after_dedupe, tokens, dirs) {
+  doc_len <- tokens %>% count(doc_id, name = "n_tokens")
+  stats <- tibble(
+    statistic = c("documents_loaded", "documents_after_dedupe",
+                  "documents_with_tokens", "total_tokens", "vocabulary_size",
+                  "mean_tokens_per_doc", "median_tokens_per_doc",
+                  "min_tokens_per_doc", "max_tokens_per_doc"),
+    value = c(n_loaded, n_after_dedupe, nrow(doc_len), nrow(tokens),
+              n_distinct(tokens$word), mean(doc_len$n_tokens),
+              median(doc_len$n_tokens), min(doc_len$n_tokens),
+              max(doc_len$n_tokens))) %>%
+    mutate(value = round(value, 2))
+
+  word_counts <- tokens %>% count(word, sort = TRUE) %>%
+    left_join(word_doc_stats(tokens) %>% select(word, doc_freq), by = "word")
+
+  write_csv(stats,       file.path(dirs$output, "descriptive_stats.csv"))
+  write_csv(word_counts, file.path(dirs$output, "word_counts.csv"))
+  list(stats = stats, word_counts = word_counts)
+}
+
+# ---- 05 Visualise word counts + build DTM -----------------------------------
+plot_word_counts <- function(word_counts, path, n = 20) {
+  p <- word_counts %>% slice_head(n = n) %>%
+    mutate(word = fct_reorder(word, n)) %>%
+    ggplot(aes(n, word)) +
+    geom_col(fill = "steelblue") +
+    labs(title = paste("Top", n, "words (after stop-word refinement)"),
+         x = "Count", y = NULL) +
+    theme_minimal()
+  ggsave(path, p, width = 8, height = 6, dpi = 300)
+}
+
+build_dtm <- function(tokens, min_docs) {
+  keep <- word_doc_stats(tokens) %>% filter(doc_freq >= min_docs)
+  tokens %>% semi_join(keep, by = "word") %>%
+    count(doc_id, word) %>% cast_dtm(doc_id, word, n)
+}
+
+# ---- 06 Topic model ---------------------------------------------------------
+fit_lda <- function(dtm, k, seed) {
+  LDA(dtm, k = k, method = "Gibbs",
+      control = list(seed = seed, burnin = 500, iter = 2000, thin = 100))
+}
+
+top_terms <- function(lda, n = 10) {
+  tidy(lda, matrix = "beta") %>% group_by(topic) %>%
+    slice_max(beta, n = n, with_ties = FALSE) %>%
+    arrange(topic, desc(beta)) %>% ungroup()
+}
+
+plot_topics <- function(terms, path) {
+  p <- terms %>%
+    mutate(term = reorder_within(term, beta, topic)) %>%
+    ggplot(aes(beta, term, fill = factor(topic))) +
+    geom_col(show.legend = FALSE) +
+    facet_wrap(~ topic, scales = "free_y") +
+    scale_y_discrete(labels = function(x) gsub("__.+$", "", x)) +
+    labs(title = "Top 10 words per topic", x = "Beta", y = NULL) +
+    theme_minimal()
+  ggsave(path, p, width = 12, height = 8, dpi = 300)
+}
+
+# ---- Run --------------------------------------------------------------------
+raw_df   <- load_text(INPUT_FILE, TEXT_COL, HAS_HEADER)           # 01
+clean    <- clean_text(raw_df)                                    # 02
+deduped  <- remove_duplicates(clean)                              # 03
+
+tokens <- deduped %>%
+  tokenise() %>%
+  correct_spelling(SPELL_MAX_FREQ, SPELL_DICT,
+                   file.path(DIRS$output, "spelling_corrections.csv")) %>%
+  lemmatise()
+
+# Save pre-processed data for later use
+saveRDS(tokens, file.path(DIRS$processed, "tokens_preprocessed.rds"))
+write_csv(deduped, file.path(DIRS$processed, "documents_clean.csv"))
+
+# 04 Refine stop words, then count words
+stops  <- refine_stopwords(tokens, STOP_DOC_PROP)
+tokens <- apply_stops(tokens, stops)
+desc   <- write_descriptives(nrow(raw_df), nrow(deduped), tokens, DIRS)
+print(desc$stats)
+
+# 05 Visualise + DTM
+plot_word_counts(desc$word_counts, file.path(DIRS$figures, "word_counts.png"))
+dtm <- build_dtm(tokens, MIN_DOCS)
+message("DTM: ", nrow(dtm), " documents x ", ncol(dtm), " terms")
+
+# 06 First model, then add words that dominate several topics as stop words
+lda0  <- fit_lda(dtm, K_TOPICS, SEED)
+terms0 <- top_terms(lda0)
+
+repeat_words <- terms0 %>% count(term, name = "n_topics") %>%
+  filter(n_topics >= REPEAT_TOPICS)
+stops$custom <- bind_rows(
+  stops$custom,
+  repeat_words %>% transmute(word = term,
+    reason = paste("top-10 word in", n_topics, "topics"), doc_prop = NA_real_))
+write_csv(stops$custom, file.path(DIRS$output, "custom_stopwords.csv"))
+write_csv(terms0, file.path(DIRS$output, "topic_terms_before_stopword_refinement.csv"))
+
+tokens <- apply_stops(tokens, stops)
+dtm    <- build_dtm(tokens, MIN_DOCS)
+lda    <- fit_lda(dtm, K_TOPICS, SEED)
+terms  <- top_terms(lda)
+
+# One CSV: each topic with its top ten words
+terms %>% group_by(topic) %>% mutate(rank = row_number()) %>% ungroup() %>%
+  select(topic, rank, term) %>%
+  pivot_wider(names_from = rank, values_from = term, names_prefix = "word_") %>%
+  write_csv(file.path(DIRS$output, "topic_top_words.csv"))
+
+write_csv(tidy(lda, matrix = "gamma"), file.path(DIRS$output, "doc_topics.csv"))
+saveRDS(lda, file.path(DIRS$output, "lda_model.rds"))
+plot_topics(terms, file.path(DIRS$figures, "topic_model_top_words.png"))
+
+print(terms %>% group_by(topic) %>%
+        summarise(top_words = paste(term, collapse = ", ")))
+message("Done. See output/, figures/ and data/processed/")
+
 ```
 ## R Markdown
 
